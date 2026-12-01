@@ -31,3 +31,7 @@ results/control_gs_native/matrix/stage/
 # Local offline refactor replay; compact verification is versioned separately.
 archive/refactor_20261026/replay/
 archive/refactor_20261026/replay_failed_worker_path/
+
+# Regenerable search_app binary index/fingerprint stores (rebuilt via build_index.py)
+transformation_classification/search_app/fingerprints.npz
+transformation_classification/search_app/transformation_search.db
