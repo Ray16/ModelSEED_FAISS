@@ -36,6 +36,7 @@ for _p in (str(APP_DIR), str(CENSUS_DIR)):
 import fg_panel as F
 from fingerprints import (
     canonicalize_direction,
+    compute_whole_substrate_similarity,
     drfp_tanimoto_batch,
     featurize_single_reaction,
     hybrid_cosine_batch,
@@ -45,7 +46,7 @@ MAX_SMILES_LEN = 4000
 MAX_QUERY_LEN = 200
 MAX_LIMIT = 200
 MAX_TOP_K = 100
-VALID_METRICS = frozenset({"drfp", "hybrid", "rxnfp"})
+VALID_METRICS = frozenset({"drfp", "hybrid", "rxnfp", "substrate", "combined"})
 TID_RE = re.compile(r"^T\d{5}$")
 RXN_ID_RE = re.compile(r"^rxn\d{5,6}$")
 EC_PREFIX_RE = re.compile(r"^\d{1,2}(\.\d{1,3}){0,3}$")
@@ -120,6 +121,7 @@ class TransformationSearchEngine:
         self.tid_to_tokens: dict[str, frozenset[str]] = {}
         self.tid_to_signed_tokens: dict[str, frozenset[tuple[str, int]]] = {}
         self.fp_idx_to_coupling: list[str] = [""] * len(self.rxn_ids)
+        self.fp_idx_to_stripped: list[str] = [""] * len(self.rxn_ids)
         self.sig_to_tid: dict[str, str] = {}
         self._build_memory_indexes()
 
@@ -157,13 +159,14 @@ class TransformationSearchEngine:
 
         by_tid: dict[str, list[int]] = collections.defaultdict(list)
         for row in conn.execute(
-            "SELECT transformation_id, fp_idx, energy_coupling FROM reactions "
-            "WHERE status = 'ok' AND fp_idx IS NOT NULL"
+            "SELECT transformation_id, fp_idx, energy_coupling, stripped_rxn_smiles "
+            "FROM reactions WHERE status = 'ok' AND fp_idx IS NOT NULL"
         ):
             idx = int(row["fp_idx"])
             by_tid[row["transformation_id"]].append(idx)
             if 0 <= idx < len(self.fp_idx_to_coupling):
                 self.fp_idx_to_coupling[idx] = row["energy_coupling"] or ""
+                self.fp_idx_to_stripped[idx] = row["stripped_rxn_smiles"] or ""
         self.tid_to_fp_idxs = {
             tid: np.array(idxs, dtype=np.int32) for tid, idxs in by_tid.items()
         }
@@ -617,7 +620,9 @@ class TransformationSearchEngine:
         top_k = max(1, min(int(top_k), MAX_TOP_K))
 
         if metric not in VALID_METRICS:
-            raise ValidationError(f"Invalid metric: {metric} (choose drfp, hybrid, or rxnfp)")
+            raise ValidationError(
+                f"Invalid metric: {metric} (choose drfp, hybrid, rxnfp, substrate, or combined)"
+            )
         if bool(rxn_id) == bool(rxn_smiles):
             raise ValidationError("Provide exactly one of rxn_id or rxn_smiles")
         valid_couplings = {
@@ -627,15 +632,17 @@ class TransformationSearchEngine:
         if energy_coupling not in valid_couplings:
             raise ValidationError(f"Invalid energy_coupling: {energy_coupling}")
 
-        drfp_mat = self.stripped_drfp_packed if strip_cofactors else self.drfp_packed
-        drfp_pop_arr = self.stripped_drfp_popcount if strip_cofactors else self.drfp_popcount
-        ecfp_unit_mat = self.stripped_ecfp4_diff_unit if strip_cofactors else self.ecfp4_diff_unit
-        ecfp_norm_arr = self.stripped_ecfp4_diff_norm if strip_cofactors else self.ecfp4_diff_norm
+        use_stripped_fp = bool(strip_cofactors or metric == "combined")
+        drfp_mat = self.stripped_drfp_packed if use_stripped_fp else self.drfp_packed
+        drfp_pop_arr = self.stripped_drfp_popcount if use_stripped_fp else self.drfp_popcount
+        ecfp_unit_mat = self.stripped_ecfp4_diff_unit if use_stripped_fp else self.ecfp4_diff_unit
+        ecfp_norm_arr = self.stripped_ecfp4_diff_norm if use_stripped_fp else self.ecfp4_diff_norm
 
         conn = self._get_conn()
         exclude_fp_idx: int | None = None
         seed_rxnfp_vec: np.ndarray | None = None
         seed_has_wildcard = False
+        query_stripped_smi = ""
 
         if rxn_id:
             if not RXN_ID_RE.match(rxn_id):
@@ -662,6 +669,7 @@ class TransformationSearchEngine:
             fp_idx = int(row["fp_idx"])
             exclude_fp_idx = fp_idx
             seed_has_wildcard = bool(row["has_wildcard"])
+            query_stripped_smi = self.fp_idx_to_stripped[fp_idx] or (row["canonical_rxn_smiles"] or "")
             q_drfp_packed = drfp_mat[fp_idx]
             q_drfp_pop = int(drfp_pop_arr[fp_idx])
             q_ecfp_unit = ecfp_unit_mat[fp_idx]
@@ -709,7 +717,8 @@ class TransformationSearchEngine:
             seed_tid = cls_info["transformation_id"]
             seed_has_wildcard = bool(cls_info.get("has_wildcard", False))
             canon_smi = cls_info["canonical_rxn_smiles"]
-            fp_smi = cls_info.get("canonical_stripped_smiles") or canon_smi if strip_cofactors else canon_smi
+            query_stripped_smi = cls_info.get("canonical_stripped_smiles") or canon_smi
+            fp_smi = query_stripped_smi if use_stripped_fp else canon_smi
             fp = featurize_single_reaction(fp_smi)
             q_drfp_packed = fp["drfp_packed"]
             q_drfp_pop = int(fp["drfp_popcount"])
@@ -818,6 +827,7 @@ class TransformationSearchEngine:
             }
 
         # Score candidates
+        sub_metrics_cache: dict[int, dict[str, float]] = {}
         if metric == "drfp":
             scores = drfp_tanimoto_batch(
                 q_drfp_packed,
@@ -836,6 +846,30 @@ class TransformationSearchEngine:
                 drfp_mat[cand_idxs],
                 drfp_pop_arr[cand_idxs],
             )
+        elif metric == "substrate":
+            sub_arr = np.zeros((len(cand_idxs),), dtype=np.float32)
+            for pos, fp_i in enumerate(cand_idxs.tolist()):
+                sm = compute_whole_substrate_similarity(
+                    query_stripped_smi, self.fp_idx_to_stripped[fp_i]
+                )
+                sub_metrics_cache[fp_i] = sm
+                sub_arr[pos] = sm["substrate_score"]
+            scores = sub_arr
+        elif metric == "combined":
+            drfp_sc = drfp_tanimoto_batch(
+                q_drfp_packed,
+                q_drfp_pop,
+                drfp_mat[cand_idxs],
+                drfp_pop_arr[cand_idxs],
+            )
+            sub_arr = np.zeros((len(cand_idxs),), dtype=np.float32)
+            for pos, fp_i in enumerate(cand_idxs.tolist()):
+                sm = compute_whole_substrate_similarity(
+                    query_stripped_smi, self.fp_idx_to_stripped[fp_i]
+                )
+                sub_metrics_cache[fp_i] = sm
+                sub_arr[pos] = sm["substrate_score"]
+            scores = (0.50 * drfp_sc + 0.50 * sub_arr).astype(np.float32)
         else:  # rxnfp
             scores = (self.rxnfp_unit[cand_idxs] @ seed_rxnfp_vec).astype(np.float32)
 
@@ -871,6 +905,11 @@ class TransformationSearchEngine:
             start=1,
         ):
             rec = meta_map.get(rid, {})
+            sm = sub_metrics_cache.get(fp_i)
+            if sm is None:
+                sm = compute_whole_substrate_similarity(
+                    query_stripped_smi, self.fp_idx_to_stripped[fp_i]
+                )
             hits.append(
                 {
                     "rank": rank,
@@ -878,6 +917,10 @@ class TransformationSearchEngine:
                     "score": round(float(sc), 4),
                     "drfp_tanimoto": round(float(d_sc), 4),
                     "hybrid_cosine": round(float(h_sc), 4),
+                    "substrate_tanimoto": sm["substrate_tanimoto"],
+                    "product_tanimoto": sm["product_tanimoto"],
+                    "size_ratio": sm["size_ratio"],
+                    "substrate_score": sm["substrate_score"],
                     "match_scope": scope_map[fp_i],
                     "transformation_id": rec.get("transformation_id", ""),
                     "signature": rec.get("signature", ""),

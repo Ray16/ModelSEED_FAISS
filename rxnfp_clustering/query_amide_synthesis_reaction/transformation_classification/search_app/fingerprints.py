@@ -12,9 +12,12 @@ Matches the repository's benchmark-winning conventions in
 """
 from __future__ import annotations
 
+import functools
+import itertools
+
 import numpy as np
 from drfp import DrfpEncoder
-from rdkit import Chem, RDLogger
+from rdkit import Chem, DataStructs, RDLogger
 from rdkit.Chem import rdFingerprintGenerator as fpg
 
 RDLogger.DisableLog("rdApp.*")
@@ -186,3 +189,116 @@ def hybrid_cosine_batch(
     nz = denom > 0.0
     out[nz] = (ecfp_dot[nz] + drfp_dot[nz]) / denom[nz]
     return out
+
+
+# --------------------------------------------------------------------------
+# Stage 2b: Whole-substrate bipartite Morgan Tanimoto + heavy-atom size ratio
+# --------------------------------------------------------------------------
+_MORGAN_2D = fpg.GetMorganGenerator(radius=2, fpSize=FP_DIM, includeChirality=False)
+
+
+@functools.lru_cache(maxsize=32768)
+def _organic_species_fp_and_size(smi: str):
+    """Return `(MorganBitVect, n_heavy)` for an organic species (has C), else None."""
+    if not smi:
+        return None
+    clean = _wildcards_to_methyl_smiles(smi)
+    mol = Chem.MolFromSmiles(clean)
+    if mol is None:
+        return None
+    if not any(a.GetAtomicNum() == 6 for a in mol.GetAtoms()):
+        return None
+    n_heavy = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() > 1)
+    if n_heavy == 0:
+        return None
+    return _MORGAN_2D.GetFingerprint(mol), n_heavy
+
+
+def _extract_organic_sides(stripped_rxn_smiles: str) -> tuple[list, list]:
+    if not stripped_rxn_smiles or ">>" not in stripped_rxn_smiles:
+        return [], []
+    lhs, rhs = stripped_rxn_smiles.split(">>", 1)
+    l_list = [
+        item
+        for s in lhs.split(".")
+        if s and (item := _organic_species_fp_and_size(s)) is not None
+    ]
+    r_list = [
+        item
+        for s in rhs.split(".")
+        if s and (item := _organic_species_fp_and_size(s)) is not None
+    ]
+    return l_list, r_list
+
+
+def _bipartite_match_side(
+    q_side: list[tuple], c_side: list[tuple]
+) -> tuple[float, float]:
+    """Return `(mean_tanimoto, min_size_ratio)` for optimal 1-to-1 organic matching."""
+    nq, nc = len(q_side), len(c_side)
+    if nq == 0 or nc == 0:
+        return 0.0, 0.0
+    sim = [
+        [DataStructs.TanimotoSimilarity(q_side[i][0], c_side[j][0]) for j in range(nc)]
+        for i in range(nq)
+    ]
+    srat = [
+        [
+            min(q_side[i][1], c_side[j][1]) / max(q_side[i][1], c_side[j][1])
+            for j in range(nc)
+        ]
+        for i in range(nq)
+    ]
+    k = min(nq, nc)
+    if max(nq, nc) <= 4:
+        best_pairs = None
+        best_sum = -1.0
+        if nq <= nc:
+            for perm in itertools.permutations(range(nc), nq):
+                tot = sum(sim[i][perm[i]] for i in range(nq))
+                if tot > best_sum:
+                    best_sum = tot
+                    best_pairs = [(i, perm[i]) for i in range(nq)]
+        else:
+            for perm in itertools.permutations(range(nq), nc):
+                tot = sum(sim[perm[j]][j] for j in range(nc))
+                if tot > best_sum:
+                    best_sum = tot
+                    best_pairs = [(perm[j], j) for j in range(nc)]
+    else:
+        used_c: set[int] = set()
+        best_pairs = []
+        for i in range(nq):
+            best_j = max(
+                (j for j in range(nc) if j not in used_c),
+                key=lambda j: sim[i][j],
+                default=None,
+            )
+            if best_j is not None:
+                used_c.add(best_j)
+                best_pairs.append((i, best_j))
+
+    denom = max(nq, nc)
+    mean_tan = sum(sim[i][j] for i, j in best_pairs) / denom
+    min_srat = min(srat[i][j] for i, j in best_pairs) if best_pairs else 0.0
+    if k < denom:
+        min_srat *= k / denom
+    return float(mean_tan), float(min_srat)
+
+
+def compute_whole_substrate_similarity(
+    query_stripped_smiles: str, cand_stripped_smiles: str
+) -> dict[str, float]:
+    """Compute Stage-2b whole-substrate bipartite Tanimoto, product Tanimoto,
+    worst-pair heavy-atom size ratio, and composite substrate_score in [0, 1]."""
+    ql, qr = _extract_organic_sides(query_stripped_smiles)
+    cl, cr = _extract_organic_sides(cand_stripped_smiles)
+    sub_tan, size_rat = _bipartite_match_side(ql, cl)
+    prod_tan, _ = _bipartite_match_side(qr, cr)
+    sub_score = 0.50 * sub_tan + 0.30 * prod_tan + 0.20 * size_rat
+    return {
+        "substrate_tanimoto": round(sub_tan, 4),
+        "product_tanimoto": round(prod_tan, 4),
+        "size_ratio": round(size_rat, 4),
+        "substrate_score": round(sub_score, 4),
+    }

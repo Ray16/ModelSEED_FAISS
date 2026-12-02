@@ -516,31 +516,31 @@
 <div class="container">
 
   <header>
-    <div class="eyebrow">ModelSEED Reaction Transformation Classification (v2)</div>
+    <div class="eyebrow">ModelSEED Reaction Transformation Classification (v3)</div>
     <h1>How Chemical Transformations Are Encoded</h1>
     <p>
       Each balanced biochemical reaction is represented as a direction-folded, signed signature of the
       functional groups and small inorganic species net created (<strong>+</strong>) or destroyed (<strong>&minus;</strong>)
-      across the arrow, after stripping conjugate cofactor pairs.
+      across the arrow, after stripping conjugate cofactor pairs and tagging exact energy coupling.
     </p>
   </header>
 
   <div class="kpi-grid">
     <div class="kpi">
-      <div class="val">21,459</div>
-      <div class="lbl">Classified ModelSEED reactions (of 33,246; wildcards &amp; unbalanced excluded)</div>
+      <div class="val">29,221</div>
+      <div class="lbl">Classified ModelSEED reactions (21,459 exact + 7,762 balanced wildcards; of 33,246)</div>
     </div>
     <div class="kpi">
-      <div class="val">64 + 2 + 26</div>
-      <div class="lbl">Curated SMARTS groups + 2 ring counts + 26 small inorganic species tokens</div>
+      <div class="val">85 + 2 + 40</div>
+      <div class="lbl">Curated SMARTS groups + 2 ring counts + 40 small inorganic species tokens</div>
     </div>
     <div class="kpi">
-      <div class="val">472 <span style="font-size:14px;font-weight:500;color:#64748b;">(2,227 total)</span></div>
+      <div class="val">632 <span style="font-size:14px;font-weight:500;color:#64748b;">(3,049 total)</span></div>
       <div class="lbl">Populated classes (&ge;5 reactions), covering 87% of classified reactions</div>
     </div>
     <div class="kpi">
-      <div class="val">0.901 / 0.876</div>
-      <div class="lbl">EC3 homogeneity / purity across 9,205 EC-annotated reactions</div>
+      <div class="val">0.894 / 0.866</div>
+      <div class="lbl">EC3 homogeneity / purity across 13,937 EC3-annotated reactions</div>
     </div>
   </div>
 

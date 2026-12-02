@@ -16,11 +16,13 @@ PY=/nfs/lambda_stor_01/homes/rzhu/miniforge3/envs/palm/bin/python
 
 ```bash
 $PY build_index.py --workers 16
+# Fast SQLite-only rebuild (reuses fingerprints.npz):
+$PY build_index.py --db-only
 ```
 
 Generates:
-- `transformation_search.db` — SQLite database with indexed tables (`transformation_types`, `reactions`, `transformation_tokens`, `reaction_cofactors`).
-- `fingerprints.npz` — direction-canonicalised 2048-bit packed DRFP (`uint8`, 256 bytes/reaction), L2-normalised 2048-dim ECFP4-diff (`float32`) + raw L2 norms (for exact `[ECFP4-diff || DRFP]` Hybrid cosine), and aligned precomputed RXNFP embeddings (`shift_rxnfp_modelseed.npy`) where available.
+- `transformation_search.db` — SQLite database with indexed tables (`transformation_types`, `reactions`, `transformation_tokens`, `reaction_cofactors`), including `exact_cofactor_tags`, `energy_coupling`, `has_wildcard`, and `stripped_rxn_smiles`.
+- `fingerprints.npz` — direction-canonicalised 2048-bit packed DRFP (`uint8`, 256 bytes/reaction) and chiral L2-normalised 2048-dim ECFP4-diff (`float32`) for **both** full and cofactor-stripped reaction SMILES, plus aligned precomputed RXNFP embeddings (`shift_rxnfp_modelseed.npy`) where available.
 
 > **Note on RXNFP vs. DRFP/Hybrid:** DRFP Tanimoto and Hybrid cosine are computed on direction-canonicalised reaction SMILES and work for **both** database `rxn_id` seeds and arbitrary custom reaction SMILES. RXNFP cosine uses the precomputed `shift_rxnfp_modelseed.npy` embeddings (DB orientation) and is available for database `rxn_id` seeds that appear in `shift_modelseed.parquet`.
 
@@ -54,4 +56,4 @@ Then open `http://127.0.0.1:8765` in your browser. The server binds strictly to 
 | `GET` | `/api/types` | Search transformation types (`q`, `transformation_id`, `ec3`, `include_plus`, `include_minus`, `cofactor_tag`, `direction_agnostic`, `limit`, `offset`) |
 | `GET` | `/api/types/<T00001>/reactions` | Paginated reactions in a transformation type (`cofactor_tag`, `ec`, `text`, `limit`, `offset`) |
 | `POST` | `/api/classify` | Classify a reaction SMILES via `fg_panel` and return matching DB reactions |
-| `POST` | `/api/similar` | Within-type similarity search from `rxn_id` or custom `rxn_smiles` (`metric`: `hybrid` \| `drfp` \| `rxnfp`, `top_k`, `same_cofactor`, `broaden`) |
+| `POST` | `/api/similar` | Within-type similarity search from `rxn_id` or custom `rxn_smiles` (`metric`: `hybrid` \| `drfp` \| `rxnfp` \| `substrate` \| `combined`, `top_k`, `same_cofactor`, `strip_cofactors`, `energy_coupling`, `exclude_uncoupled_hydrolysis`, `include_wildcards`, `broaden`) |

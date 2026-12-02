@@ -333,6 +333,36 @@ def test_stage1_energy_coupling_and_hydrolysis_guard(engine: TransformationSearc
     assert any(h["rxn_id"] == "rxn21296" for h in no_hyd["hits"])
 
 
+def test_stage2b_whole_substrate_and_combined_ranking(engine: TransformationSearchEngine):
+    # Glutarate + cadaverine ATP->ADP+Pi: combined metric must rank rxn05123
+    # (glutamate + putrescine) #1 and penalise giant UDP-MurNAc-peptide rxn22343 via size_ratio
+    ATP = "Nc1ncnc2c1ncn2[C@@H]1O[C@H](COP(=O)([O-])OP(=O)([O-])OP(=O)([O-])[O-])[C@@H](O)[C@H]1O"
+    ADP = "Nc1ncnc2c1ncn2[C@@H]1O[C@H](COP(=O)([O-])OP(=O)([O-])[O-])[C@@H](O)[C@H]1O"
+    PI = "O=P([O-])([O-])O"
+    q_adp = f"O=C([O-])CCCC(=O)[O-].[NH3+]CCCCC[NH3+].{ATP}>>O=C([O-])CCCC(=O)NCCCCC[NH3+].{ADP}.{PI}"
+
+    res = engine.search_similar_reactions(
+        rxn_smiles=q_adp,
+        metric="combined",
+        top_k=10,
+        energy_coupling="atp_adp_pi",
+    )
+    assert len(res["hits"]) == 10
+    assert res["hits"][0]["rxn_id"] == "rxn05123"
+    assert res["hits"][0]["size_ratio"] > 0.75
+    assert res["hits"][0]["substrate_tanimoto"] > 0.3
+
+    # Verify substrate metric works standalone too
+    sub_res = engine.search_similar_reactions(
+        rxn_smiles=q_adp,
+        metric="substrate",
+        top_k=5,
+        energy_coupling="atp_adp_pi",
+    )
+    assert sub_res["hits"][0]["rxn_id"] == "rxn05123"
+    assert all("substrate_score" in h and "size_ratio" in h for h in sub_res["hits"])
+
+
 def test_similar_broaden_fallback_for_rare_class(engine: TransformationSearchEngine):
     conn = engine._get_conn()
     rare = conn.execute(
