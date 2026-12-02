@@ -334,6 +334,12 @@ class FGTSearchRequestHandler(BaseHTTPRequestHandler):
                 broaden = _parse_bool(body.get("broaden"), False)
                 strip_cofactors = _parse_bool(body.get("strip_cofactors"), False)
                 include_wildcards = _parse_bool(body.get("include_wildcards"), False)
+                energy_coupling = body.get("energy_coupling", "") or ""
+                if not isinstance(energy_coupling, str):
+                    raise ValidationError("energy_coupling must be a string")
+                exclude_uncoupled_hydrolysis = _parse_bool(
+                    body.get("exclude_uncoupled_hydrolysis"), False
+                )
                 res = self.server.engine.search_similar_reactions(
                     rxn_id=rxn_id,
                     rxn_smiles=rxn_smiles,
@@ -343,6 +349,8 @@ class FGTSearchRequestHandler(BaseHTTPRequestHandler):
                     broaden=broaden,
                     strip_cofactors=strip_cofactors,
                     include_wildcards=include_wildcards,
+                    energy_coupling=energy_coupling,
+                    exclude_uncoupled_hydrolysis=exclude_uncoupled_hydrolysis,
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

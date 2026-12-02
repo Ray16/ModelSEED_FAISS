@@ -181,6 +181,7 @@ def main():
         status_n[res.status] += 1
         rec = {"rxn_id": rid, "ec": ec, "name": name, "status": res.status,
                "residual": res.residual, "delta": res.delta, "cofactor": res.cofactor,
+               "exact_cofactor": res.exact_cofactor, "energy_coupling": res.energy_coupling,
                "has_wildcard": int(res.has_wildcard), "stripped_smiles": res.stripped_smiles}
         if res.status == "ok":
             raw = F.signature(res.delta, keep_stoichiometry=args.keep_stoichiometry)
@@ -218,16 +219,18 @@ def main():
         w = csv.writer(fh, delimiter="\t")
         w.writerow(["rxn_id", "ec", "status", "class_id", "class_support", "class_signature",
                     "written_opposite_to_label", "residual", "cofactor_tags", "net_delta_db_direction",
-                    "name", "has_wildcard", "stripped_rxn_smiles"])
+                    "name", "has_wildcard", "stripped_rxn_smiles", "exact_cofactor_tags",
+                    "energy_coupling"])
         for r in out:
             if r["status"] != "ok":
                 w.writerow([r["rxn_id"], r["ec"], r["status"], "", "", "", "", "", "", "",
-                            r["name"], r["has_wildcard"], ""])
+                            r["name"], r["has_wildcard"], "", "", ""])
                 continue
             w.writerow([r["rxn_id"], r["ec"], "ok", cid[r["key"]], supp[r["key"]],
                         lab[r["key"]], int(r["flipped"] != rev[r["key"]]), r["residual"],
                         fmt_delta(r["cofactor"]), fmt_delta(r["delta"]), r["name"],
-                        r["has_wildcard"], r["stripped_smiles"]])
+                        r["has_wildcard"], r["stripped_smiles"],
+                        fmt_delta(r["exact_cofactor"]), r["energy_coupling"]])
 
     # ---- 4b. per-class table ---------------------------------------------
     with open(os.path.join(args.outdir, "transformation_signatures.tsv"), "w", newline="") as fh:
@@ -289,6 +292,9 @@ def main():
              f"{'on' if args.tautomer else 'off'}")
     L.append(f"- Cofactor pairs removed (reactions carrying each tag): " +
              ", ".join(f"{k} {v}" for k, v in cof_tag_n.most_common()))
+    ecoup_n = collections.Counter(r["energy_coupling"] for r in ok)
+    L.append(f"- Stage-1 energy coupling: " +
+             ", ".join(f"{k} {v}" for k, v in ecoup_n.most_common()))
     L.append("")
     L.append(f"| variant | distinct | ≥2 | ≥5 | ≥10 | reactions in classes ≥{args.min_support} |")
     L.append("|---|--:|--:|--:|--:|--:|")

@@ -168,6 +168,7 @@ def build_index(
     rxnfp_parquet: Path,
     rxnfp_npy: Path,
     workers: int = 16,
+    db_only: bool = False,
 ) -> dict:
     t0 = time.time()
     workers = max(1, min(workers, os.cpu_count() or 1))
@@ -223,6 +224,8 @@ def build_index(
             opp = int(opp_raw) if opp_raw else 0
             residual = (row.get("residual") or "").strip()
             cof_tags = (row.get("cofactor_tags") or "").strip()
+            exact_cof_tags = (row.get("exact_cofactor_tags") or "").strip()
+            energy_coupling = (row.get("energy_coupling") or "").strip()
             net_delta = (row.get("net_delta_db_direction") or "").strip()
             has_wc_raw = (row.get("has_wildcard") or "").strip()
             has_wc = int(has_wc_raw) if has_wc_raw else 0
@@ -255,6 +258,8 @@ def build_index(
                     opp,
                     residual,
                     cof_tags,
+                    exact_cof_tags,
+                    energy_coupling,
                     net_delta,
                     ec,
                     name,
@@ -270,43 +275,38 @@ def build_index(
                 cof_rows.append((rid, tag, sign))
 
     n_ok = len(ok_rxn_ids)
-    print(
-        f"Loaded {len(ttype_rows):,} transformation types, {len(rxn_rows):,} reactions "
-        f"({n_ok:,} classified 'ok', {sum(ok_has_wildcard):,} balanced wildcards). "
-        f"Computing full + cofactor-stripped fingerprints with {workers} workers...",
-        flush=True,
-    )
-
-    # 4. Compute direction-canonicalised full + stripped DRFP & ECFP4-diff in parallel
-    drfp_packed = np.zeros((n_ok, PACKED_BYTES), dtype=np.uint8)
-    drfp_popcount = np.zeros((n_ok,), dtype=np.int32)
-    ecfp4_diff_unit = np.zeros((n_ok, FP_DIM), dtype=np.float32)
-    ecfp4_diff_norm = np.zeros((n_ok,), dtype=np.float32)
-    stripped_drfp_packed = np.zeros((n_ok, PACKED_BYTES), dtype=np.uint8)
-    stripped_drfp_popcount = np.zeros((n_ok,), dtype=np.int32)
-    stripped_ecfp4_diff_unit = np.zeros((n_ok, FP_DIM), dtype=np.float32)
-    stripped_ecfp4_diff_norm = np.zeros((n_ok,), dtype=np.float32)
-
-    chunk_size = 128
-    chunks = [fp_jobs[i : i + chunk_size] for i in range(0, n_ok, chunk_size)]
-    t_fp = time.time()
-    if workers == 1:
-        for chunk in chunks:
-            idxs, dp, dpop, eu, en, sdp, sdpop, seu, sen = _fp_chunk_worker(chunk)
-            drfp_packed[idxs] = dp
-            drfp_popcount[idxs] = dpop
-            ecfp4_diff_unit[idxs] = eu
-            ecfp4_diff_norm[idxs] = en
-            stripped_drfp_packed[idxs] = sdp
-            stripped_drfp_popcount[idxs] = sdpop
-            stripped_ecfp4_diff_unit[idxs] = seu
-            stripped_ecfp4_diff_norm[idxs] = sen
+    if db_only and fp_path.is_file():
+        print(
+            f"Loaded {len(ttype_rows):,} transformation types, {len(rxn_rows):,} reactions "
+            f"({n_ok:,} classified 'ok'). Reusing existing {fp_path.name} (--db-only).",
+            flush=True,
+        )
+        with np.load(fp_path) as z:
+            n_rxnfp = int(z["rxnfp_mask"].sum()) if "rxnfp_mask" in z else 0
     else:
-        with mp.get_context("fork").Pool(workers) as pool:
-            done = 0
-            for idxs, dp, dpop, eu, en, sdp, sdpop, seu, sen in pool.imap_unordered(
-                _fp_chunk_worker, chunks
-            ):
+        print(
+            f"Loaded {len(ttype_rows):,} transformation types, {len(rxn_rows):,} reactions "
+            f"({n_ok:,} classified 'ok', {sum(ok_has_wildcard):,} balanced wildcards). "
+            f"Computing full + cofactor-stripped fingerprints with {workers} workers...",
+            flush=True,
+        )
+
+        # 4. Compute direction-canonicalised full + stripped DRFP & ECFP4-diff in parallel
+        drfp_packed = np.zeros((n_ok, PACKED_BYTES), dtype=np.uint8)
+        drfp_popcount = np.zeros((n_ok,), dtype=np.int32)
+        ecfp4_diff_unit = np.zeros((n_ok, FP_DIM), dtype=np.float32)
+        ecfp4_diff_norm = np.zeros((n_ok,), dtype=np.float32)
+        stripped_drfp_packed = np.zeros((n_ok, PACKED_BYTES), dtype=np.uint8)
+        stripped_drfp_popcount = np.zeros((n_ok,), dtype=np.int32)
+        stripped_ecfp4_diff_unit = np.zeros((n_ok, FP_DIM), dtype=np.float32)
+        stripped_ecfp4_diff_norm = np.zeros((n_ok,), dtype=np.float32)
+
+        chunk_size = 128
+        chunks = [fp_jobs[i : i + chunk_size] for i in range(0, n_ok, chunk_size)]
+        t_fp = time.time()
+        if workers == 1:
+            for chunk in chunks:
+                idxs, dp, dpop, eu, en, sdp, sdpop, seu, sen = _fp_chunk_worker(chunk)
                 drfp_packed[idxs] = dp
                 drfp_popcount[idxs] = dpop
                 ecfp4_diff_unit[idxs] = eu
@@ -315,39 +315,53 @@ def build_index(
                 stripped_drfp_popcount[idxs] = sdpop
                 stripped_ecfp4_diff_unit[idxs] = seu
                 stripped_ecfp4_diff_norm[idxs] = sen
-                done += len(idxs)
-                if done % 5120 < chunk_size or done == n_ok:
-                    print(
-                        f"  fingerprinted {done:,}/{n_ok:,} ({time.time() - t_fp:.1f}s)",
-                        flush=True,
-                    )
+        else:
+            with mp.get_context("fork").Pool(workers) as pool:
+                done = 0
+                for idxs, dp, dpop, eu, en, sdp, sdpop, seu, sen in pool.imap_unordered(
+                    _fp_chunk_worker, chunks
+                ):
+                    drfp_packed[idxs] = dp
+                    drfp_popcount[idxs] = dpop
+                    ecfp4_diff_unit[idxs] = eu
+                    ecfp4_diff_norm[idxs] = en
+                    stripped_drfp_packed[idxs] = sdp
+                    stripped_drfp_popcount[idxs] = sdpop
+                    stripped_ecfp4_diff_unit[idxs] = seu
+                    stripped_ecfp4_diff_norm[idxs] = sen
+                    done += len(idxs)
+                    if done % 5120 < chunk_size or done == n_ok:
+                        print(
+                            f"  fingerprinted {done:,}/{n_ok:,} ({time.time() - t_fp:.1f}s)",
+                            flush=True,
+                        )
 
-    # 5. Align RXNFP embeddings
-    rxnfp_unit, rxnfp_mask = load_rxnfp_alignment(ok_rxn_ids, rxnfp_parquet, rxnfp_npy)
-    n_rxnfp = int(rxnfp_mask.sum())
-    print(
-        f"Aligned RXNFP embeddings: {n_rxnfp:,}/{n_ok:,} ({100.0 * n_rxnfp / max(1, n_ok):.1f}%)",
-        flush=True,
-    )
+        # 5. Align RXNFP embeddings
+        rxnfp_unit, rxnfp_mask = load_rxnfp_alignment(ok_rxn_ids, rxnfp_parquet, rxnfp_npy)
+        n_rxnfp = int(rxnfp_mask.sum())
+        print(
+            f"Aligned RXNFP embeddings: {n_rxnfp:,}/{n_ok:,} ({100.0 * n_rxnfp / max(1, n_ok):.1f}%)",
+            flush=True,
+        )
 
-    # 6. Save fingerprint store atomically
-    fp_tmp = fp_path.with_suffix(".tmp.npz")
-    np.savez(
-        fp_tmp,
-        rxn_ids=np.array(ok_rxn_ids, dtype="U16"),
-        has_wildcard=np.array(ok_has_wildcard, dtype=bool),
-        drfp_packed=drfp_packed,
-        drfp_popcount=drfp_popcount,
-        ecfp4_diff_unit=ecfp4_diff_unit,
-        ecfp4_diff_norm=ecfp4_diff_norm,
-        stripped_drfp_packed=stripped_drfp_packed,
-        stripped_drfp_popcount=stripped_drfp_popcount,
-        stripped_ecfp4_diff_unit=stripped_ecfp4_diff_unit,
-        stripped_ecfp4_diff_norm=stripped_ecfp4_diff_norm,
-        rxnfp_unit=rxnfp_unit,
-        rxnfp_mask=rxnfp_mask,
-    )
-    os.replace(fp_tmp, fp_path)
+        # 6. Save fingerprint store atomically
+        fp_tmp = fp_path.with_suffix(".tmp.npz")
+        np.savez(
+            fp_tmp,
+            rxn_ids=np.array(ok_rxn_ids, dtype="U16"),
+            has_wildcard=np.array(ok_has_wildcard, dtype=bool),
+            drfp_packed=drfp_packed,
+            drfp_popcount=drfp_popcount,
+            ecfp4_diff_unit=ecfp4_diff_unit,
+            ecfp4_diff_norm=ecfp4_diff_norm,
+            stripped_drfp_packed=stripped_drfp_packed,
+            stripped_drfp_popcount=stripped_drfp_popcount,
+            stripped_ecfp4_diff_unit=stripped_ecfp4_diff_unit,
+            stripped_ecfp4_diff_norm=stripped_ecfp4_diff_norm,
+            rxnfp_unit=rxnfp_unit,
+            rxnfp_mask=rxnfp_mask,
+        )
+        os.replace(fp_tmp, fp_path)
 
     # 7. Build SQLite database atomically
     db_tmp = db_path.with_suffix(".tmp.db")
@@ -380,6 +394,8 @@ def build_index(
                 written_opposite_to_label INTEGER NOT NULL DEFAULT 0,
                 residual TEXT,
                 cofactor_tags TEXT,
+                exact_cofactor_tags TEXT NOT NULL DEFAULT '',
+                energy_coupling TEXT NOT NULL DEFAULT '',
                 net_delta_db_direction TEXT,
                 ec TEXT,
                 name TEXT,
@@ -421,9 +437,10 @@ def build_index(
             """
             INSERT INTO reactions (
                 rxn_id, status, transformation_id, written_opposite_to_label, residual,
-                cofactor_tags, net_delta_db_direction, ec, name, definition,
-                rxn_smiles, canonical_rxn_smiles, stripped_rxn_smiles, has_wildcard, fp_idx
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                cofactor_tags, exact_cofactor_tags, energy_coupling, net_delta_db_direction,
+                ec, name, definition, rxn_smiles, canonical_rxn_smiles,
+                stripped_rxn_smiles, has_wildcard, fp_idx
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rxn_rows,
         )
@@ -447,6 +464,7 @@ def build_index(
             CREATE INDEX idx_rxn_ec ON reactions (ec);
             CREATE INDEX idx_rxn_fp_idx ON reactions (fp_idx);
             CREATE INDEX idx_rxn_wildcard ON reactions (has_wildcard);
+            CREATE INDEX idx_rxn_coupling ON reactions (energy_coupling);
 
             CREATE INDEX idx_tokens_token_sign ON transformation_tokens (token, sign);
             CREATE INDEX idx_tokens_tid ON transformation_tokens (transformation_id);
@@ -523,6 +541,11 @@ def main():
         type=int,
         default=int(os.environ.get("FGT_WORKERS", "16")),
     )
+    ap.add_argument(
+        "--db-only",
+        action="store_true",
+        help="Rebuild SQLite DB only, reusing existing fingerprints.npz",
+    )
     args = ap.parse_args()
     build_index(
         signatures_tsv=args.signatures_tsv,
@@ -533,6 +556,7 @@ def main():
         rxnfp_parquet=args.rxnfp_parquet,
         rxnfp_npy=args.rxnfp_npy,
         workers=args.workers,
+        db_only=args.db_only,
     )
 
 

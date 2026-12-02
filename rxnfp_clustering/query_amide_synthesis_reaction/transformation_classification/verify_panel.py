@@ -328,6 +328,23 @@ check(wc_unbal.status == "unbalanced",
 stripped = F.strip_cofactors_smiles(f"{ATP}.CC(=O)O.CCN>>{AMP}.{PPI}.CC(=O)NCC", COF)
 check(stripped == "CC(=O)O.CCN>>CC(=O)NCC", f"C strip_cofactors_smiles -> {stripped}")
 
+# Stage-1 exact cofactor tags and energy_coupling classification
+r_amp = run(f"{ATP}.CC(=O)O.CCN>>{AMP}.{PPI}.CC(=O)NCC")
+check(r_amp.exact_cofactor == {"ATP>AMP+PPi": 1} and r_amp.energy_coupling == "atp_amp_ppi",
+      f"C exact_cofactor/coupling ATP->AMP+PPi: {r_amp.exact_cofactor} / {r_amp.energy_coupling}")
+r_adp = run(f"{ATP}.CC(=O)O.CCN>>{ADP}.{PI}.CC(=O)NCC")
+check(r_adp.exact_cofactor == {"ATP>ADP+Pi": 1} and r_adp.energy_coupling == "atp_adp_pi",
+      f"C exact_cofactor/coupling ATP->ADP+Pi: {r_adp.exact_cofactor} / {r_adp.energy_coupling}")
+r_gtp = run(f"{GTP}.CC(=O)O.CCN>>{GDP}.{PI}.CC(=O)NCC")
+check(r_gtp.exact_cofactor == {"GTP>GDP+Pi": 1} and r_gtp.energy_coupling == "ntp_other",
+      f"C exact_cofactor/coupling GTP->GDP+Pi: {r_gtp.exact_cofactor} / {r_gtp.energy_coupling}")
+r_hyd = run("CC(=O)NCC.O>>CC(=O)O.CCN")
+check(r_hyd.energy_coupling == "hydrolysis_uncoupled",
+      f"C energy_coupling amide hydrolysis: {r_hyd.energy_coupling}")
+r_thio = run("CC(=O)SC.CCN>>CC(=O)NCC.CS")
+check(r_thio.energy_coupling == "thioester",
+      f"C energy_coupling thioester aminolysis: {r_thio.energy_coupling}")
+
 # D. real ModelSEED rows (SMILES copied verbatim from the corpus)
 REAL = {
     "rxn04042 ADP:glucose 6-phosphotransferase": (

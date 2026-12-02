@@ -543,7 +543,9 @@ def featurize_species(smi, tautomer=False, wildcard="exclude"):
 class RxnResult:
     status: str      # ok | wildcard | unbalanced | parse_fail | no_arrow | empty_side
     delta: dict = field(default_factory=dict)       # token -> net count (R - L), DB direction
-    cofactor: dict = field(default_factory=dict)    # tag -> signed count, DB direction
+    cofactor: dict = field(default_factory=dict)    # generic tag -> signed count, DB direction
+    exact_cofactor: dict = field(default_factory=dict)  # exact tag (e.g. ATP>AMP+PPi, NADH) -> signed count
+    energy_coupling: str = ""        # Stage-1 thermodynamic/energy coupling class
     residual: str = ""               # sub-type when the FG signature is empty
     has_wildcard: bool = False       # True when classified via balanced_methyl / methyl wildcard approx
     stripped_smiles: str = ""        # cofactor-stripped reaction SMILES (DB direction)
@@ -593,13 +595,26 @@ def _try_pair(a_side, b_side, a_pred, b_pred, extra, table):
     return None
 
 
-def remove_cofactor_pairs(L, R, table):
-    """Remove conjugate cofactor pairs (only when the partner is on the OTHER
-    side, so e.g. Pi consumed by a phosphorylase is kept as chemistry).
-    Returns (L_kept, R_kept, tags: Counter tag -> signed count, + = forward:
-    donor/oxidised form consumed on the left)."""
+_EXACT_REDOX_TAGS = {
+    "NAD": "NADH", "NADP": "NADPH", "FAD": "FADH2", "FMN": "FMNH2",
+    "ASC": "ascorbate", "F420": "F420H2", "Q": "quinol",
+    "SAM": "SAM>SAH", "PAPS": "PAPS>PAP",
+}
+
+
+def _exact_tag(role, fam, generic_tag):
+    if role == "P":
+        return generic_tag.replace("NTP", f"{fam}TP").replace("NDP", f"{fam}DP").replace("NMP", f"{fam}MP")
+    if generic_tag:
+        return generic_tag
+    return _EXACT_REDOX_TAGS.get(fam, TAG_NAMES.get(fam, fam))
+
+
+def remove_cofactor_pairs_detailed(L, R, table):
+    """Remove conjugate cofactor pairs and return (L_kept, R_kept, generic_tags, exact_tags)."""
     L, R = list(L), list(R)
     tags = collections.Counter()
+    exact_tags = collections.Counter()
     rules = [(lambda c, h=hi: c[0] == "P" and c[2] == h,
               lambda ca, cb, l=lo: cb[0] == "P" and cb[1] == ca[1] and cb[2] == l,
               extra, tag) for hi, lo, extra, tag in _PHOSPHO_RULES]
@@ -620,16 +635,53 @@ def remove_cofactor_pairs(L, R, table):
                 if hit is None:
                     continue
                 i, js = hit
-                fam = _cof_of(a_side[i], table)[1]
+                cof_a = _cof_of(a_side[i], table)
+                role, fam = cof_a[0], cof_a[1]
                 a_side.pop(i)
                 for j in sorted(js, reverse=True):
                     b_side.pop(j)
-                tags[tag or TAG_NAMES[fam]] += sign
+                g_tag = tag or TAG_NAMES[fam]
+                e_tag = _exact_tag(role, fam, tag)
+                tags[g_tag] += sign
+                exact_tags[e_tag] += sign
                 progress = True
                 break
             if progress:
                 break   # restart from the longest rule
-    return L, R, tags
+    return L, R, tags, exact_tags
+
+
+def remove_cofactor_pairs(L, R, table):
+    """Remove conjugate cofactor pairs (only when the partner is on the OTHER
+    side, so e.g. Pi consumed by a phosphorylase is kept as chemistry).
+    Returns (L_kept, R_kept, tags: Counter tag -> signed count, + = forward:
+    donor/oxidised form consumed on the left)."""
+    L2, R2, tags, _ = remove_cofactor_pairs_detailed(L, R, table)
+    return L2, R2, tags
+
+
+_REDOX_GENERIC = frozenset({"NAD(P)H", "FADH2", "FMNH2", "quinol", "ascorbate", "F420H2"})
+
+
+def classify_energy_coupling(delta, cofactor, exact_cofactor):
+    """Assign a Stage-1 thermodynamic / energy-coupling class."""
+    if "ATP>AMP+PPi" in exact_cofactor:
+        return "atp_amp_ppi"
+    if "ATP>ADP+Pi" in exact_cofactor:
+        return "atp_adp_pi"
+    if any(k in exact_cofactor for k in ("ATP>ADP", "ADP>AMP", "ADP>AMP+Pi")):
+        return "atp_phospho"
+    if any(k.startswith(("NTP>", "NDP>")) for k in cofactor):
+        return "ntp_other"
+    if delta.get("thioester", 0) * delta.get("thiol", 0) < 0:
+        return "thioester"
+    if any(k in _REDOX_GENERIC for k in cofactor):
+        return "redox"
+    if cofactor:
+        return "group_donor"
+    if "sp:H2O" in delta:
+        return "hydrolysis_uncoupled"
+    return "uncoupled"
 
 
 def _multiset(recs, key):
@@ -733,7 +785,7 @@ def assemble(rxn_smiles, feats, cof_table, wildcard="exclude"):
     if hl != hr:
         return RxnResult("unbalanced")
     identical = _multiset(L, "iso") == _multiset(R, "iso")
-    L2, R2, tags = remove_cofactor_pairs(L, R, cof_table)
+    L2, R2, tags, exact_tags = remove_cofactor_pairs_detailed(L, R, cof_table)
     stripped_smi = (
         ".".join(r.get("fp_smiles", r["smiles"]) for r in L2)
         + ">>"
@@ -746,10 +798,14 @@ def assemble(rxn_smiles, feats, cof_table, wildcard="exclude"):
         tot.subtract(r["counts"])
     delta = {k: v for k, v in tot.items() if v != 0}
     cof = {k: v for k, v in tags.items() if v != 0}
+    exact_cof = {k: v for k, v in exact_tags.items() if v != 0}
+    coupling = classify_energy_coupling(delta, cof, exact_cof)
     res = RxnResult(
         "ok",
         delta=delta,
         cofactor=cof,
+        exact_cofactor=exact_cof,
+        energy_coupling=coupling,
         has_wildcard=has_wc,
         stripped_smiles=stripped_smi,
     )

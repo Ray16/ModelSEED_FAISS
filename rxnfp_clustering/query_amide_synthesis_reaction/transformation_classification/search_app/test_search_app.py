@@ -307,6 +307,32 @@ def test_wildcard_provenance_gating(engine: TransformationSearchEngine):
     assert wc_cls["classification"]["has_wildcard"] is True
 
 
+def test_stage1_energy_coupling_and_hydrolysis_guard(engine: TransformationSearchEngine):
+    # Filter specifically for ATP->AMP+PPi (excludes GTP/CTP and ATP->ADP+Pi)
+    amp_only = engine.search_similar_reactions(
+        rxn_smiles=GLUTARATE_CADAVERINE_ATP_AMP,
+        metric="drfp",
+        top_k=10,
+        strip_cofactors=True,
+        energy_coupling="atp_amp_ppi",
+    )
+    assert len(amp_only["hits"]) == 10
+    assert all(h["energy_coupling"] == "atp_amp_ppi" for h in amp_only["hits"])
+    assert all("ATP>AMP+PPi" in h["exact_cofactor_tags"] for h in amp_only["hits"])
+
+    # Direct condensation query with exclude_uncoupled_hydrolysis=True must filter out EC 3.5.1 hydrolases
+    hyd_query = "O=C([O-])CCCC(=O)[O-].[NH3+]CCCCC[NH3+]>>O=C([O-])CCCC(=O)NCCCCC[NH3+].O"
+    no_hyd = engine.search_similar_reactions(
+        rxn_smiles=hyd_query,
+        metric="drfp",
+        top_k=10,
+        exclude_uncoupled_hydrolysis=True,
+    )
+    assert all(h["energy_coupling"] != "hydrolysis_uncoupled" for h in no_hyd["hits"])
+    # The 3 ATP-coupled siderophore trimerisations (rxn21296/21300/21301) survive!
+    assert any(h["rxn_id"] == "rxn21296" for h in no_hyd["hits"])
+
+
 def test_similar_broaden_fallback_for_rare_class(engine: TransformationSearchEngine):
     conn = engine._get_conn()
     rare = conn.execute(

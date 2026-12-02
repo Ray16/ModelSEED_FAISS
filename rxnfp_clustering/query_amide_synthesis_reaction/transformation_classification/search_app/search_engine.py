@@ -119,6 +119,7 @@ class TransformationSearchEngine:
         self.tid_to_fp_idxs: dict[str, np.ndarray] = {}
         self.tid_to_tokens: dict[str, frozenset[str]] = {}
         self.tid_to_signed_tokens: dict[str, frozenset[tuple[str, int]]] = {}
+        self.fp_idx_to_coupling: list[str] = [""] * len(self.rxn_ids)
         self.sig_to_tid: dict[str, str] = {}
         self._build_memory_indexes()
 
@@ -156,10 +157,13 @@ class TransformationSearchEngine:
 
         by_tid: dict[str, list[int]] = collections.defaultdict(list)
         for row in conn.execute(
-            "SELECT transformation_id, fp_idx FROM reactions "
+            "SELECT transformation_id, fp_idx, energy_coupling FROM reactions "
             "WHERE status = 'ok' AND fp_idx IS NOT NULL"
         ):
-            by_tid[row["transformation_id"]].append(int(row["fp_idx"]))
+            idx = int(row["fp_idx"])
+            by_tid[row["transformation_id"]].append(idx)
+            if 0 <= idx < len(self.fp_idx_to_coupling):
+                self.fp_idx_to_coupling[idx] = row["energy_coupling"] or ""
         self.tid_to_fp_idxs = {
             tid: np.array(idxs, dtype=np.int32) for tid, idxs in by_tid.items()
         }
@@ -523,6 +527,8 @@ class TransformationSearchEngine:
             "canonical_rxn_smiles": canon_smi,
             "canonical_stripped_smiles": canon_stripped,
             "cofactor_tags": dict(res.cofactor),
+            "exact_cofactor_tags": dict(res.exact_cofactor),
+            "energy_coupling": res.energy_coupling,
             "delta": dict(res.delta),
             "residual": res.residual,
             "tokens": tokens,
@@ -561,8 +567,8 @@ class TransformationSearchEngine:
         rows = conn.execute(
             f"""
             SELECT r.rxn_id, r.transformation_id, r.written_opposite_to_label,
-                   r.residual, r.cofactor_tags, r.ec, r.name, r.definition,
-                   r.rxn_smiles, r.canonical_rxn_smiles,
+                   r.residual, r.cofactor_tags, r.exact_cofactor_tags, r.energy_coupling,
+                   r.ec, r.name, r.definition, r.rxn_smiles, r.canonical_rxn_smiles,
                    t.signature, t.human_label
             FROM reactions r
             LEFT JOIN transformation_types t ON t.transformation_id = r.transformation_id
@@ -601,16 +607,25 @@ class TransformationSearchEngine:
         broaden: bool = False,
         strip_cofactors: bool = False,
         include_wildcards: bool = False,
+        energy_coupling: str = "",
+        exclude_uncoupled_hydrolysis: bool = False,
     ) -> dict[str, Any]:
         rxn_id = (rxn_id or "").strip()
         rxn_smiles = (rxn_smiles or "").strip()
         metric = (metric or "hybrid").strip().lower()
+        energy_coupling = (energy_coupling or "").strip().lower()
         top_k = max(1, min(int(top_k), MAX_TOP_K))
 
         if metric not in VALID_METRICS:
             raise ValidationError(f"Invalid metric: {metric} (choose drfp, hybrid, or rxnfp)")
         if bool(rxn_id) == bool(rxn_smiles):
             raise ValidationError("Provide exactly one of rxn_id or rxn_smiles")
+        valid_couplings = {
+            "", "atp", "atp_amp_ppi", "atp_adp_pi", "atp_phospho", "ntp_other",
+            "thioester", "redox", "group_donor", "hydrolysis_uncoupled", "uncoupled",
+        }
+        if energy_coupling not in valid_couplings:
+            raise ValidationError(f"Invalid energy_coupling: {energy_coupling}")
 
         drfp_mat = self.stripped_drfp_packed if strip_cofactors else self.drfp_packed
         drfp_pop_arr = self.stripped_drfp_popcount if strip_cofactors else self.drfp_popcount
@@ -719,8 +734,19 @@ class TransformationSearchEngine:
 
         allow_wc = bool(include_wildcards or seed_has_wildcard)
 
-        def _wc_ok(idx: int) -> bool:
-            return allow_wc or not bool(self.has_wildcard[idx])
+        def _cand_ok(idx: int) -> bool:
+            if not allow_wc and bool(self.has_wildcard[idx]):
+                return False
+            ec_c = self.fp_idx_to_coupling[idx]
+            if exclude_uncoupled_hydrolysis and ec_c == "hydrolysis_uncoupled":
+                return False
+            if energy_coupling:
+                if energy_coupling == "atp":
+                    if ec_c not in ("atp_amp_ppi", "atp_adp_pi", "atp_phospho"):
+                        return False
+                elif ec_c != energy_coupling:
+                    return False
+            return True
 
         # Select candidate pool
         scope_map: dict[int, str] = {}
@@ -730,7 +756,7 @@ class TransformationSearchEngine:
             else:
                 primary_idxs = self.tid_to_fp_idxs.get(seed_tid, np.zeros((0,), dtype=np.int32))
             for idx in primary_idxs.tolist():
-                if idx != exclude_fp_idx and _wc_ok(idx):
+                if idx != exclude_fp_idx and _cand_ok(idx):
                     scope_map[idx] = "same_type"
 
         broadened = False
@@ -756,7 +782,7 @@ class TransformationSearchEngine:
                 if same_cofactor and seed_cofactors:
                     for cand_tid in top_neighbors:
                         for idx in self._cofactor_fp_idxs(cand_tid, seed_cofactors).tolist():
-                            if idx != exclude_fp_idx and idx not in scope_map and _wc_ok(idx):
+                            if idx != exclude_fp_idx and idx not in scope_map and _cand_ok(idx):
                                 scope_map[idx] = "token_overlap"
                         if len(scope_map) >= max(top_k * 5, 100):
                             break
@@ -764,7 +790,7 @@ class TransformationSearchEngine:
                 if len(scope_map) < top_k:
                     for cand_tid in top_neighbors:
                         for idx in self.tid_to_fp_idxs.get(cand_tid, ()).tolist():
-                            if idx != exclude_fp_idx and idx not in scope_map and _wc_ok(idx):
+                            if idx != exclude_fp_idx and idx not in scope_map and _cand_ok(idx):
                                 scope_map[idx] = "token_overlap"
                         if len(scope_map) >= max(top_k * 5, 100):
                             break
@@ -772,7 +798,7 @@ class TransformationSearchEngine:
             # Final fallback: unconstrained corpus if still fewer than top_k
             if len(scope_map) < top_k:
                 for idx in range(len(self.rxn_ids)):
-                    if idx != exclude_fp_idx and idx not in scope_map and _wc_ok(idx):
+                    if idx != exclude_fp_idx and idx not in scope_map and _cand_ok(idx):
                         scope_map[idx] = "corpus_fallback"
 
         cand_idxs = np.array(sorted(scope_map.keys()), dtype=np.int32)
@@ -860,6 +886,8 @@ class TransformationSearchEngine:
                     "name": rec.get("name", "") or "",
                     "definition": rec.get("definition", "") or "",
                     "cofactor_tags": rec.get("cofactor_tags", "") or "",
+                    "exact_cofactor_tags": rec.get("exact_cofactor_tags", "") or "",
+                    "energy_coupling": rec.get("energy_coupling", "") or "",
                     "written_opposite_to_label": bool(rec.get("written_opposite_to_label", 0)),
                     "has_wildcard": bool(self.has_wildcard[fp_i]),
                     "canonical_rxn_smiles": rec.get("canonical_rxn_smiles", "") or "",

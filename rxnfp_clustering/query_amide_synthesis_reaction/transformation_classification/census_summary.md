@@ -8,6 +8,7 @@
 - Classified reactions: **29221**
 - Panel: 85 SMARTS groups + 2 skeleton counts + 40 small-species tokens; tautomer canonicalisation: off
 - Cofactor pairs removed (reactions carrying each tag): NAD(P)H 6134, SAM>SAH 1098, NTP>NDP 691, NTP>NMP+PPi 591, NTP>NDP+Pi 343, PAPS>PAP 142, quinol 129, FMNH2 68, NDP>NMP 34, ascorbate 23, 510meTHF>THF 13, NDP>NMP+Pi 12, 5mTHF>THF 11, F420H2 11, 10fTHF>THF 10, 510methenylTHF>THF 1, 5fTHF>THF 1
+- Stage-1 energy coupling: uncoupled 9545, hydrolysis_uncoupled 8273, redox 6108, thioester 2417, group_donor 1225, atp_phospho 579, atp_amp_ppi 576, atp_adp_pi 314, ntp_other 184
 
 | variant | distinct | ≥2 | ≥5 | ≥10 | reactions in classes ≥5 |
 |---|--:|--:|--:|--:|--:|
