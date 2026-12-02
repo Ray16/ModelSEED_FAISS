@@ -362,6 +362,21 @@ def test_stage2b_whole_substrate_and_combined_ranking(engine: TransformationSear
     assert sub_res["hits"][0]["rxn_id"] == "rxn05123"
     assert all("substrate_score" in h and "size_ratio" in h for h in sub_res["hits"])
 
+    # Strict substrate filters: exclude_self_condensation + min_size_ratio=0.60
+    # must exclude self-condensation rxn21314 (size_ratio=0.47) and promote rxn21038 to #1
+    strict_amp = engine.search_similar_reactions(
+        rxn_smiles=GLUTARATE_CADAVERINE_ATP_AMP,
+        metric="combined",
+        top_k=10,
+        energy_coupling="atp_amp_ppi",
+        min_size_ratio=0.60,
+        exclude_self_condensation=True,
+    )
+    assert strict_amp["hits"][0]["rxn_id"] == "rxn21038"
+    assert all(not h["is_self_condensation"] for h in strict_amp["hits"])
+    assert all(h["size_ratio"] >= 0.60 for h in strict_amp["hits"])
+    assert all(h["rxn_id"] != "rxn21314" for h in strict_amp["hits"])
+
 
 def test_similar_broaden_fallback_for_rare_class(engine: TransformationSearchEngine):
     conn = engine._get_conn()

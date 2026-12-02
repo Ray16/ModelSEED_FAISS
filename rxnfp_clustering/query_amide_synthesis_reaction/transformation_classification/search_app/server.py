@@ -340,6 +340,14 @@ class FGTSearchRequestHandler(BaseHTTPRequestHandler):
                 exclude_uncoupled_hydrolysis = _parse_bool(
                     body.get("exclude_uncoupled_hydrolysis"), False
                 )
+                exclude_self_condensation = _parse_bool(
+                    body.get("exclude_self_condensation"), False
+                )
+                raw_msr = body.get("min_size_ratio", 0.0)
+                try:
+                    min_size_ratio = float(raw_msr) if raw_msr not in (None, "") else 0.0
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError("min_size_ratio must be a float in [0, 1]") from exc
                 res = self.server.engine.search_similar_reactions(
                     rxn_id=rxn_id,
                     rxn_smiles=rxn_smiles,
@@ -351,6 +359,8 @@ class FGTSearchRequestHandler(BaseHTTPRequestHandler):
                     include_wildcards=include_wildcards,
                     energy_coupling=energy_coupling,
                     exclude_uncoupled_hydrolysis=exclude_uncoupled_hydrolysis,
+                    min_size_ratio=min_size_ratio,
+                    exclude_self_condensation=exclude_self_condensation,
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

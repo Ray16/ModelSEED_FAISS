@@ -612,11 +612,14 @@ class TransformationSearchEngine:
         include_wildcards: bool = False,
         energy_coupling: str = "",
         exclude_uncoupled_hydrolysis: bool = False,
+        min_size_ratio: float = 0.0,
+        exclude_self_condensation: bool = False,
     ) -> dict[str, Any]:
         rxn_id = (rxn_id or "").strip()
         rxn_smiles = (rxn_smiles or "").strip()
         metric = (metric or "hybrid").strip().lower()
         energy_coupling = (energy_coupling or "").strip().lower()
+        min_size_ratio = max(0.0, min(float(min_size_ratio or 0.0), 1.0))
         top_k = max(1, min(int(top_k), MAX_TOP_K))
 
         if metric not in VALID_METRICS:
@@ -814,6 +817,22 @@ class TransformationSearchEngine:
         if metric == "rxnfp" and len(cand_idxs) > 0:
             cand_idxs = cand_idxs[self.rxnfp_mask[cand_idxs]]
 
+        # Stage-2b hard substrate filters (size_ratio & self-condensation gate)
+        sub_metrics_cache: dict[int, dict[str, Any]] = {}
+        if len(cand_idxs) > 0 and (min_size_ratio > 0.0 or exclude_self_condensation):
+            kept = []
+            for fp_i in cand_idxs.tolist():
+                sm = compute_whole_substrate_similarity(
+                    query_stripped_smi, self.fp_idx_to_stripped[fp_i]
+                )
+                sub_metrics_cache[fp_i] = sm
+                if min_size_ratio > 0.0 and sm["size_ratio"] < min_size_ratio:
+                    continue
+                if exclude_self_condensation and sm["is_self_condensation"]:
+                    continue
+                kept.append(fp_i)
+            cand_idxs = np.array(kept, dtype=np.int32)
+
         if len(cand_idxs) == 0:
             return {
                 "seed": seed_info,
@@ -827,7 +846,6 @@ class TransformationSearchEngine:
             }
 
         # Score candidates
-        sub_metrics_cache: dict[int, dict[str, float]] = {}
         if metric == "drfp":
             scores = drfp_tanimoto_batch(
                 q_drfp_packed,
@@ -849,10 +867,12 @@ class TransformationSearchEngine:
         elif metric == "substrate":
             sub_arr = np.zeros((len(cand_idxs),), dtype=np.float32)
             for pos, fp_i in enumerate(cand_idxs.tolist()):
-                sm = compute_whole_substrate_similarity(
-                    query_stripped_smi, self.fp_idx_to_stripped[fp_i]
-                )
-                sub_metrics_cache[fp_i] = sm
+                sm = sub_metrics_cache.get(fp_i)
+                if sm is None:
+                    sm = compute_whole_substrate_similarity(
+                        query_stripped_smi, self.fp_idx_to_stripped[fp_i]
+                    )
+                    sub_metrics_cache[fp_i] = sm
                 sub_arr[pos] = sm["substrate_score"]
             scores = sub_arr
         elif metric == "combined":
@@ -864,10 +884,12 @@ class TransformationSearchEngine:
             )
             sub_arr = np.zeros((len(cand_idxs),), dtype=np.float32)
             for pos, fp_i in enumerate(cand_idxs.tolist()):
-                sm = compute_whole_substrate_similarity(
-                    query_stripped_smi, self.fp_idx_to_stripped[fp_i]
-                )
-                sub_metrics_cache[fp_i] = sm
+                sm = sub_metrics_cache.get(fp_i)
+                if sm is None:
+                    sm = compute_whole_substrate_similarity(
+                        query_stripped_smi, self.fp_idx_to_stripped[fp_i]
+                    )
+                    sub_metrics_cache[fp_i] = sm
                 sub_arr[pos] = sm["substrate_score"]
             scores = (0.50 * drfp_sc + 0.50 * sub_arr).astype(np.float32)
         else:  # rxnfp
@@ -918,9 +940,11 @@ class TransformationSearchEngine:
                     "drfp_tanimoto": round(float(d_sc), 4),
                     "hybrid_cosine": round(float(h_sc), 4),
                     "substrate_tanimoto": sm["substrate_tanimoto"],
+                    "substrate_min_tanimoto": sm["substrate_min_tanimoto"],
                     "product_tanimoto": sm["product_tanimoto"],
                     "size_ratio": sm["size_ratio"],
                     "substrate_score": sm["substrate_score"],
+                    "is_self_condensation": sm["is_self_condensation"],
                     "match_scope": scope_map[fp_i],
                     "transformation_id": rec.get("transformation_id", ""),
                     "signature": rec.get("signature", ""),

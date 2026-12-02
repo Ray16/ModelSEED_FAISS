@@ -199,7 +199,7 @@ _MORGAN_2D = fpg.GetMorganGenerator(radius=2, fpSize=FP_DIM, includeChirality=Fa
 
 @functools.lru_cache(maxsize=32768)
 def _organic_species_fp_and_size(smi: str):
-    """Return `(MorganBitVect, n_heavy)` for an organic species (has C), else None."""
+    """Return `(MorganBitVect, n_heavy, noniso_smiles)` for an organic species (has C), else None."""
     if not smi:
         return None
     clean = _wildcards_to_methyl_smiles(smi)
@@ -211,7 +211,8 @@ def _organic_species_fp_and_size(smi: str):
     n_heavy = sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() > 1)
     if n_heavy == 0:
         return None
-    return _MORGAN_2D.GetFingerprint(mol), n_heavy
+    noniso = Chem.MolToSmiles(mol, isomericSmiles=False)
+    return _MORGAN_2D.GetFingerprint(mol), n_heavy, noniso
 
 
 def _extract_organic_sides(stripped_rxn_smiles: str) -> tuple[list, list]:
@@ -231,13 +232,21 @@ def _extract_organic_sides(stripped_rxn_smiles: str) -> tuple[list, list]:
     return l_list, r_list
 
 
+def is_self_condensation(stripped_rxn_smiles: str) -> bool:
+    """True when >=2 organic reactants on the LHS are identical (e.g. 2 A -> A-A)."""
+    l_list, _ = _extract_organic_sides(stripped_rxn_smiles)
+    if len(l_list) < 2:
+        return False
+    return len({item[2] for item in l_list}) == 1
+
+
 def _bipartite_match_side(
     q_side: list[tuple], c_side: list[tuple]
-) -> tuple[float, float]:
-    """Return `(mean_tanimoto, min_size_ratio)` for optimal 1-to-1 organic matching."""
+) -> tuple[float, float, float]:
+    """Return `(mean_tanimoto, min_tanimoto, min_size_ratio)` for optimal 1-to-1 organic matching."""
     nq, nc = len(q_side), len(c_side)
     if nq == 0 or nc == 0:
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     sim = [
         [DataStructs.TanimotoSimilarity(q_side[i][0], c_side[j][0]) for j in range(nc)]
         for i in range(nq)
@@ -279,26 +288,33 @@ def _bipartite_match_side(
                 best_pairs.append((i, best_j))
 
     denom = max(nq, nc)
-    mean_tan = sum(sim[i][j] for i, j in best_pairs) / denom
+    pair_sims = [sim[i][j] for i, j in best_pairs]
+    mean_tan = sum(pair_sims) / denom
+    min_tan = min(pair_sims) if (pair_sims and k == denom) else 0.0
     min_srat = min(srat[i][j] for i, j in best_pairs) if best_pairs else 0.0
     if k < denom:
         min_srat *= k / denom
-    return float(mean_tan), float(min_srat)
+    return float(mean_tan), float(min_tan), float(min_srat)
 
 
 def compute_whole_substrate_similarity(
     query_stripped_smiles: str, cand_stripped_smiles: str
-) -> dict[str, float]:
-    """Compute Stage-2b whole-substrate bipartite Tanimoto, product Tanimoto,
-    worst-pair heavy-atom size ratio, and composite substrate_score in [0, 1]."""
+) -> dict[str, float | bool]:
+    """Compute Stage-2b whole-substrate bipartite Tanimoto (mean & min),
+    product Tanimoto, worst-pair heavy-atom size ratio, self-condensation flag,
+    and composite substrate_score in [0, 1]."""
     ql, qr = _extract_organic_sides(query_stripped_smiles)
     cl, cr = _extract_organic_sides(cand_stripped_smiles)
-    sub_tan, size_rat = _bipartite_match_side(ql, cl)
-    prod_tan, _ = _bipartite_match_side(qr, cr)
-    sub_score = 0.50 * sub_tan + 0.30 * prod_tan + 0.20 * size_rat
+    sub_mean, sub_min, size_rat = _bipartite_match_side(ql, cl)
+    prod_tan, _, _ = _bipartite_match_side(qr, cr)
+    # Weight both mean and worst-partner Tanimoto so one good substrate cannot hide a poor partner
+    sub_score = 0.30 * sub_mean + 0.25 * sub_min + 0.25 * prod_tan + 0.20 * size_rat
+    cand_self = len(cl) >= 2 and len({item[2] for item in cl}) == 1
     return {
-        "substrate_tanimoto": round(sub_tan, 4),
+        "substrate_tanimoto": round(sub_mean, 4),
+        "substrate_min_tanimoto": round(sub_min, 4),
         "product_tanimoto": round(prod_tan, 4),
         "size_ratio": round(size_rat, 4),
         "substrate_score": round(sub_score, 4),
+        "is_self_condensation": cand_self,
     }
